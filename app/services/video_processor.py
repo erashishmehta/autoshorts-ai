@@ -133,6 +133,7 @@ def process_video(video_path, output_dir, progress_callback=None):
                 output_file,
                 output_dir,
                 progress_callback,
+                segments=segments,
             )
 
             generated.append(generated_video)

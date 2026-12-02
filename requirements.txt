@@ -4,4 +4,4 @@ uvicorn[standard]
 python-multipart
 faster-whisper
 av<19
-opencv-python
+opencv-python==4.11.0.86

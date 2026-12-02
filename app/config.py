@@ -24,7 +24,9 @@ CPU_THREADS = 4
 NUM_WORKERS = 1
 
 # Video configuration
-CLIP_LENGTH = 45
+# The AI chooses each Short duration from transcript-aligned candidates.
+MIN_CLIP_LENGTH = 30
+MAX_CLIP_LENGTH = 180
 MAX_CLIPS = 5
 VIDEO_WIDTH = 1080
 VIDEO_HEIGHT = 1920
