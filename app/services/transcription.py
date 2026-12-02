@@ -54,6 +54,7 @@ def transcribe_audio(model, audio_path, duration, progress_callback=None):
         beam_size=1,
         vad_filter=True,
         condition_on_previous_text=False,
+        word_timestamps=True,
     )
 
     _report(f"Detected language: {info.language}", progress_callback)
@@ -63,11 +64,24 @@ def transcribe_audio(model, audio_path, duration, progress_callback=None):
     last_log_time = time.time()
 
     for index, segment in enumerate(whisper_segments, start=1):
+        words = []
+        
+        if segment.words:
+            for word in segment.words:
+                words.append(
+                    {
+                        "start": float(word.start),
+                        "end": float(word.end),
+                        "text": word.word.strip(),
+                    }
+                )
+
         segments.append(
             {
                 "start": float(segment.start),
                 "end": float(segment.end),
                 "text": segment.text.strip(),
+                "words": words,
             }
         )
 

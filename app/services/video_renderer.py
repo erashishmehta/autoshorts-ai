@@ -87,7 +87,7 @@ def generate_video(
         f"crop=1080:1920:"
         f"x='{zoomed_crop_x}':"
         "y='(in_h-1920)/2',"
-        f"subtitles=filename={subtitle_file.name}"
+        f"ass=filename={subtitle_file.name}"
     )
 
     # Step 5: Render the final video.

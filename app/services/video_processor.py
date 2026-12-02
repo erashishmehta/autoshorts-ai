@@ -7,7 +7,7 @@ from app.services.transcription import get_whisper_model, transcribe_audio
 from app.utils.helpers import report
 from app.services.clip_selector import find_best_clips
 from app.services.face_tracker import detect_face_crop_x
-from app.services.subtitle_generator import create_srt
+from app.services.subtitle_generator import create_ass
 from app.services.video_renderer import generate_video
 from app.utils.ffmpeg import (
     FFMPEG_BIN,
@@ -116,7 +116,7 @@ def process_video(video_path, output_dir, progress_callback=None):
 
         for index, clip in enumerate(clips, start=1):
             name = f"short_{index:02}"
-            subtitle_file = output_dir / f"{name}.srt"
+            subtitle_file = output_dir / f"{name}.ass"
             output_file = output_dir / f"{name}.mp4"
 
             report(
@@ -124,7 +124,7 @@ def process_video(video_path, output_dir, progress_callback=None):
                 progress_callback,
             )
 
-            create_srt(segments, clip, subtitle_file, progress_callback)
+            create_ass(segments, clip, subtitle_file, progress_callback)
 
             generated_video = generate_video(
                 video_path,
