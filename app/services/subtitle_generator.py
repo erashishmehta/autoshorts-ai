@@ -1,8 +1,21 @@
 
-"""ASS subtitle generation with word-level karaoke highlighting."""
+"""Professional ASS subtitles with karaoke highlighting and pop animations."""
 
 from pathlib import Path
-import re
+
+
+# Words that receive additional visual emphasis.
+EMPHASIS_WORDS = {
+    "wow", "what", "why", "wait", "look", "never",
+    "finally", "secret", "revealed", "surprise", "danger",
+    "win", "lost", "amazing", "crazy", "seriously",
+    "incredible", "unbelievable", "destroyed", "eliminated",
+    "caught", "found", "saved", "impossible", "really",
+    "best", "worst", "biggest", "first", "last",
+}
+
+MAX_WORDS_PER_LINE = 5
+MAX_CHARS_PER_LINE = 27
 
 
 def ass_timestamp(seconds):
@@ -25,24 +38,61 @@ def escape_ass_text(text):
     return text.replace("\n", r"\N")
 
 
-def split_word_text(text):
-    """Split text into words while preserving punctuation."""
-    return re.findall(r"\S+", str(text).strip())
+def is_emphasis_word(text):
+    """Check whether a word should receive additional emphasis."""
+    cleaned = "".join(
+        character for character in text.lower()
+        if character.isalnum()
+    )
+    return cleaned in EMPHASIS_WORDS
+
+
+def group_words(words):
+    """Group words into readable caption lines."""
+    groups = []
+    current_group = []
+    current_length = 0
+
+    for word in words:
+        word_length = len(word["text"])
+
+        would_exceed_length = (
+            current_group
+            and current_length + word_length + 1 > MAX_CHARS_PER_LINE
+        )
+
+        would_exceed_count = (
+            len(current_group) >= MAX_WORDS_PER_LINE
+        )
+
+        if would_exceed_length or would_exceed_count:
+            groups.append(current_group)
+            current_group = []
+            current_length = 0
+
+        current_group.append(word)
+        current_length += word_length + (1 if len(current_group) > 1 else 0)
+
+    if current_group:
+        groups.append(current_group)
+
+    return groups
 
 
 def create_ass(segments, clip, output_path, progress_callback=None):
-    """Create word-highlighted ASS subtitles for one clip."""
+    """Create professional word-highlighted ASS subtitles."""
+
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    message = f"Creating animated subtitles: {output_path.name}"
+    message = f"Creating professional subtitles: {output_path.name}"
     print(f"[AutoShorts] {message}", flush=True)
 
     if progress_callback:
         progress_callback(message)
 
-    header = """[Script Info]
-Title: AutoShorts Animated Subtitles
+    header = r"""[Script Info]
+Title: AutoShorts Professional Subtitles
 ScriptType: v4.00+
 WrapStyle: 2
 ScaledBorderAndShadow: yes
@@ -51,7 +101,7 @@ PlayResY: 1920
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,Arial,68,&H0000FFFF,&H00FFFFFF,&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,4,1,2,80,80,180,1
+Style: Default,Arial,72,&H0000FFFF,&H00FFFFFF,&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,5,2,2,75,75,180,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -63,32 +113,42 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         segment_start = float(segment["start"])
         segment_end = float(segment["end"])
 
-        start = max(segment_start, float(clip["start"]))
-        end = min(segment_end, float(clip["end"]))
+        clip_start = float(clip["start"])
+        clip_end = float(clip["end"])
+
+        start = max(segment_start, clip_start)
+        end = min(segment_end, clip_end)
 
         if end <= start:
             continue
 
         words = segment.get("words") or []
 
-        # Fallback for segments without word-level timestamps.
+        # Fallback for segments without word timestamps.
         if not words:
             text = escape_ass_text(segment.get("text", "").strip())
 
             if text:
-                entries.append(
-                    f"Dialogue: 0,{ass_timestamp(start - clip['start'])},"
-                    f"{ass_timestamp(end - clip['start'])},"
-                    f"Default,,0,0,0,,{text}"
+                animated_text = (
+                    r"{\fscx92\fscy92"
+                    r"\t(0,140,\fscx100\fscy100)}"
+                    + text
                 )
+
+                entries.append(
+                    f"Dialogue: 0,"
+                    f"{ass_timestamp(start - clip_start)},"
+                    f"{ass_timestamp(end - clip_start)},"
+                    f"Default,,0,0,0,,{animated_text}"
+                )
+
             continue
 
-        # Keep only words that overlap the current clip.
         valid_words = []
 
         for word in words:
-            word_start = max(float(word["start"]), float(clip["start"]))
-            word_end = min(float(word["end"]), float(clip["end"]))
+            word_start = max(float(word["start"]), clip_start)
+            word_end = min(float(word["end"]), clip_end)
             word_text = str(word.get("text", "")).strip()
 
             if word_end <= word_start or not word_text:
@@ -102,10 +162,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 }
             )
 
-        # Group words into short caption lines.
-        for offset in range(0, len(valid_words), 5):
-            group = valid_words[offset:offset + 5]
-
+        # Create short, readable caption lines.
+        for group in group_words(valid_words):
             if not group:
                 continue
 
@@ -122,16 +180,35 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
                 safe_word = escape_ass_text(word["text"])
 
-                karaoke_text.append(
-                    f"{{\\k{duration}}}{safe_word}"
-                )
+                if is_emphasis_word(word["text"]):
+                    # Cyan emphasis, slightly larger font.
+                    styled_word = (
+                        f"{{\\k{duration}"
+                        r"\fs82"
+                        r"\b1"
+                        r"\1c&H00FFFF00&}"
+                        f"{safe_word}"
+                        r"{\rDefault}"
+                    )
+                else:
+                    styled_word = (
+                        f"{{\\k{duration}}}{safe_word}"
+                    )
 
-            text = " ".join(karaoke_text)
+                karaoke_text.append(styled_word)
+
+            # Subtle scale-up animation when the caption appears.
+            pop_animation = (
+                r"{\fscx92\fscy92"
+                r"\t(0,140,\fscx100\fscy100)}"
+            )
+
+            text = pop_animation + " ".join(karaoke_text)
 
             entries.append(
                 f"Dialogue: 0,"
-                f"{ass_timestamp(line_start - clip['start'])},"
-                f"{ass_timestamp(line_end - clip['start'])},"
+                f"{ass_timestamp(line_start - clip_start)},"
+                f"{ass_timestamp(line_end - clip_start)},"
                 f"Default,,0,0,0,,{text}"
             )
 
@@ -140,7 +217,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         encoding="utf-8",
     )
 
-    message = f"Animated subtitle file created: {output_path.name}"
+    message = f"Professional subtitle file created: {output_path.name}"
     print(f"[AutoShorts] {message}", flush=True)
 
     if progress_callback:
