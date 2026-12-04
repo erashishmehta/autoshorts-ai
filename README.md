@@ -23,6 +23,8 @@ Install Ollama from <https://ollama.com>, then download the model used by the ap
 ollama pull qwen2.5:3b
 ```
 
+A 7B model ranks hooks more reliably when the machine can run it: `ollama pull qwen2.5:7b`, then start the server with `OLLAMA_MODEL=qwen2.5:7b`.
+
 Make sure the Ollama app/service is running before generating Shorts. The application calls its local API at `http://localhost:11434`.
 
 ### 2. Create and activate a virtual environment
@@ -48,15 +50,18 @@ The first transcription run may take longer because Faster-Whisper may need to d
 
 ```bash
 export WHISPER_MODEL=medium
+export OLLAMA_MODEL=qwen2.5:7b
 uvicorn app.main:app --reload
 ```
+
+Set `CLIP_STORY_MODE=1` in that same shell when you also want a 90-second story cut. The default range is 18–60 seconds, with the strongest hook exported as `short_01.mp4`.
 
 ## Application workflow
 
 1. Upload a source video through the web page.
 2. The app extracts audio and transcribes speech.
-3. It identifies candidate moments and asks the local Ollama model to select clips. If AI selection fails, the clip selector can use its fallback behavior.
-4. It creates an SRT subtitle file for each selected clip.
+3. It builds 18–60 second candidates (90 seconds when `CLIP_STORY_MODE=1`), scores each one by its opening hook, and asks the local Ollama model to rank clips. The model also writes a hook line and a title, saved as `shorts.json` inside the ZIP. If AI selection fails, the highest-scoring candidates are used.
+4. It creates word-highlighted ASS subtitles for each selected clip.
 5. It renders each clip in 1080 × 1920 format, using face-aware crop positioning with a centre-crop fallback, and burns in subtitles.
 6. It packages the generated MP4 files into a ZIP for download.
 

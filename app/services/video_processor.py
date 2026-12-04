@@ -1,4 +1,4 @@
-import time
+import json
 import traceback
 from pathlib import Path
 
@@ -16,6 +16,30 @@ from app.utils.ffmpeg import (
     has_audio_stream,
     run_command,
 )
+
+def _write_shorts_manifest(clips, output_dir):
+    """Save the hook line and title beside each generated Short."""
+    manifest = []
+    for index, clip in enumerate(clips, start=1):
+        manifest.append(
+            {
+                "file": f"short_{index:02}.mp4",
+                "start": clip["start"],
+                "end": clip["end"],
+                "duration": round(float(clip["end"]) - float(clip["start"]), 1),
+                "score": clip.get("score"),
+                "hook": clip.get("hook") or "",
+                "title": clip.get("title") or "",
+            }
+        )
+
+    path = Path(output_dir) / "shorts.json"
+    path.write_text(
+        json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    return path
+
 
 # =====================================================
 # EXTRACT AUDIO
@@ -109,6 +133,7 @@ def process_video(video_path, output_dir, progress_callback=None):
             raise ValueError("Could not find suitable clips.")
 
         report(f"Found {len(clips)} suitable clips.", progress_callback)
+        _write_shorts_manifest(clips, output_dir)
 
         # STEP 7: GENERATE SHORTS
         generated = []

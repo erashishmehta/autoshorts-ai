@@ -1,17 +1,90 @@
 import re
 import traceback
 
-from app.config import MIN_CLIP_LENGTH, MAX_CLIP_LENGTH, MAX_CLIPS
+from app.config import (
+    CANDIDATE_DURATIONS,
+    MAX_CLIP_LENGTH,
+    MAX_CLIPS,
+    MIN_CLIP_LENGTH,
+)
 from app.utils.helpers import report
 from app.services.ai_selector import select_clips_with_ai
 
 # Number of transcript candidates sent to Ollama.
 AI_CANDIDATE_LIMIT = 20
 
-# Offer several possible lengths. These are candidate-generation targets, not
-# content categories or user settings. Final boundaries are aligned to speech.
-CANDIDATE_DURATIONS = (30, 45, 60, 75, 90, 120, 150, 180)
-CANDIDATE_START_STEP = 15
+# How far apart nominal window starts are. Final boundaries follow speech.
+CANDIDATE_START_STEP = 10
+
+# First words decide whether a stranger keeps watching.
+OPENING_WORD_COUNT = 8
+
+_FILLER_OPENERS = (
+    "hey guys",
+    "hi guys",
+    "hi everyone",
+    "hello everyone",
+    "hello guys",
+    "welcome back",
+    "whats up",
+    "what's up",
+    "what is up",
+    "so today",
+    "in this video",
+    "in today's video",
+    "okay so",
+    "ok so",
+    "all right so",
+    "alright so",
+    "so basically",
+    "um so",
+    "uh so",
+)
+
+_QUESTION_WORDS = {"why", "how", "what", "who", "when", "where"}
+_POWER_WORDS = {
+    "never",
+    "stop",
+    "wrong",
+    "mistake",
+    "secret",
+    "nobody",
+    "always",
+    "worst",
+    "best",
+    "dont",
+    "don't",
+    "cant",
+    "can't",
+    "actually",
+    "truth",
+    "lie",
+    "failed",
+    "lost",
+    "money",
+    "ruined",
+    "killed",
+    "banned",
+    "quit",
+    "regret",
+}
+_PAYOFF_WORDS = {
+    "because",
+    "means",
+    "result",
+    "learned",
+    "truth",
+    "actually",
+    "therefore",
+    "ended",
+    "point",
+    "reason",
+    "turns",
+    "happened",
+    "cost",
+    "saved",
+    "made",
+}
 
 # Prevent adjacent/overlapping clips from being selected.
 MIN_CLIP_GAP_SECONDS = 0.0
@@ -22,29 +95,62 @@ MIN_CLIP_GAP_SECONDS = 0.0
 # =====================================================
 
 
+def _words(text):
+    return re.findall(r"[a-z0-9']+", text.lower())
+
+
+def _opening_line(text, word_count=OPENING_WORD_COUNT):
+    words = re.findall(r"\S+", text.strip())
+    return " ".join(words[:word_count]).strip()
+
+
 def score_clip(segments):
-    text = " ".join(segment["text"] for segment in segments).lower()
-    words = re.findall(r"\b\w+\b", text)
+    """Score a window by its opening hook, a concrete detail, and a late payoff.
 
-    hooks = [
-        "secret",
-        "important",
-        "mistake",
-        "amazing",
-        "never",
-        "best",
-        "why",
-        "how",
-        "truth",
-        "surprising",
-        "incredible",
-        "problem",
-    ]
+    Word count is only a small base so a longer explanation does not beat a
+    sharper short opening.
+    """
+    text = " ".join(segment["text"] for segment in segments).strip()
+    words = _words(text)
+    if not words:
+        return 0.0
 
-    hook_score = sum(text.count(word) for word in hooks)
-    question_score = text.count("?")
+    opening = words[:OPENING_WORD_COUNT]
+    opening_text = " ".join(opening)
+    early_text = " ".join(words[:12])
 
-    return len(words) + hook_score * 5 + question_score * 3
+    hook = 0.0
+    if any(word in _QUESTION_WORDS for word in opening) or "?" in early_text:
+        hook += 8
+    if any(character.isdigit() for character in opening_text):
+        hook += 6
+    hook += 4 * len(set(opening) & _POWER_WORDS)
+    if any(word in {"you", "your"} for word in opening):
+        hook += 3
+
+    concrete = 0.0
+    if re.search(r"\d", text):
+        concrete += 4
+    if re.search(r"[$€£₹%]", text):
+        concrete += 3
+
+    payoff_zone = words[int(len(words) * 0.75) :]
+    payoff = 6.0 if set(payoff_zone) & _PAYOFF_WORDS else 0.0
+
+    penalty = 0.0
+    opener = " ".join(words[:6])
+    for filler in _FILLER_OPENERS:
+        filler_words = _words(filler)
+        if opener.startswith(filler) or (
+            filler_words and opener.split()[: len(filler_words)] == filler_words
+        ):
+            penalty += 10
+            break
+    if opening and opening[0] in {"um", "uh", "so", "and", "like", "okay", "ok"}:
+        penalty += 4
+
+    base = min(len(words), 80) * 0.15
+    return round(hook * 3 + concrete * 2 + payoff * 2 + base - penalty, 3)
 
 
 # =====================================================
@@ -77,7 +183,8 @@ def _normalise_ai_selection(ai_result, candidates):
             continue
         key = _clip_key(item)
         if key is not None and key in candidate_by_key:
-            normalised.append(candidate_by_key[key])
+            # Keep the AI copy so its hook and title survive.
+            normalised.append(item)
 
     unique = []
     seen = set()
@@ -223,9 +330,8 @@ def _generate_candidates(segments, duration):
                 continue
 
             raw_score = score_clip(selected_segments)
-            # Normalize to a per-minute score so longer excerpts do not win
-            # simply because they contain more words.
-            duration_factor = max(actual_duration / 60.0, 0.5)
+            # Light duration normalization. Hook points already dominate length.
+            duration_factor = max(actual_duration / 45.0, 0.6)
             normalized_score = round(raw_score / duration_factor, 3)
 
             candidates.append(
@@ -236,6 +342,7 @@ def _generate_candidates(segments, duration):
                     "duration": round(actual_duration, 3),
                     "target_duration": target_duration,
                     "score": normalized_score,
+                    "opening": _opening_line(transcript),
                     "text": transcript,
                 }
             )
@@ -250,9 +357,20 @@ def _generate_candidates(segments, duration):
 # =====================================================
 
 
+def _ensure_packaging(clip):
+    """Fill hook and title when the model did not return them."""
+    opening = _opening_line(clip.get("text", ""))
+    hook = " ".join(str(clip.get("hook") or opening).split()).strip("\"'")
+    title = " ".join(str(clip.get("title") or opening).split()).strip("\"'")
+    clip["hook"] = hook[:80].rstrip()
+    clip["title"] = title[:50].rstrip()
+    return clip
+
+
 def find_best_clips(segments, duration, progress_callback=None):
     report(
-        "Analyzing transcript for complete stories (30–180 second duration range)...",
+        f"Analyzing transcript for hook-first clips "
+        f"({MIN_CLIP_LENGTH}–{MAX_CLIP_LENGTH} seconds)...",
         progress_callback,
     )
 
@@ -265,7 +383,8 @@ def find_best_clips(segments, duration, progress_callback=None):
 
     if not candidates:
         report(
-            "No transcript-aligned candidates between 30 seconds and 3 minutes were found.",
+            f"No transcript-aligned candidates between {MIN_CLIP_LENGTH} and "
+            f"{MAX_CLIP_LENGTH} seconds were found.",
             progress_callback,
         )
         return []
@@ -289,6 +408,7 @@ def find_best_clips(segments, duration, progress_callback=None):
             f"duration={candidate['duration']:.1f}s | "
             f"target={candidate['target_duration']}s | "
             f"score={candidate['score']} | "
+            f"opening={candidate.get('opening', '')!r} | "
             f"text={candidate['text'][:180]!r}",
             flush=True,
         )
@@ -297,7 +417,7 @@ def find_best_clips(segments, duration, progress_callback=None):
     selected_clips = []
     try:
         report(
-            "Asking local AI to choose the best story and its natural duration...",
+            "Asking local AI to rank clips by hook, emotion, and a clear payoff...",
             progress_callback,
         )
         ai_result = select_clips_with_ai(ai_candidates)
@@ -310,7 +430,7 @@ def find_best_clips(segments, duration, progress_callback=None):
 
         if selected_clips:
             report(
-                f"AI selected {len(selected_clips)} candidate(s) with story-based durations.",
+                f"AI selected {len(selected_clips)} hook-first clip(s).",
                 progress_callback,
             )
         else:
@@ -345,7 +465,9 @@ def find_best_clips(segments, duration, progress_callback=None):
         )
         selection_method = "OLLAMA AI"
 
-    selected_clips.sort(key=lambda clip: float(clip["start"]))
+    # Keep rank order so short_01 is the strongest hook, not the earliest moment.
+    for clip in selected_clips:
+        _ensure_packaging(clip)
 
     print(f"\n[AutoShorts] FINAL SELECTION METHOD: {selection_method}", flush=True)
     for index, clip in enumerate(selected_clips, start=1):
@@ -354,7 +476,9 @@ def find_best_clips(segments, duration, progress_callback=None):
             f"ID={clip.get('id')} "
             f"{clip['start']:.1f}-{clip['end']:.1f}s "
             f"duration={clip['end'] - clip['start']:.1f}s "
-            f"score={clip.get('score')}",
+            f"score={clip.get('score')} "
+            f"title={clip.get('title')!r} "
+            f"hook={clip.get('hook')!r}",
             flush=True,
         )
 

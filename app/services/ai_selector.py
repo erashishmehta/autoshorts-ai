@@ -3,10 +3,9 @@
 import json
 import urllib.request
 
-from app.config import MAX_CLIPS, MIN_CLIP_LENGTH, MAX_CLIP_LENGTH
+from app.config import MAX_CLIPS, MIN_CLIP_LENGTH, MAX_CLIP_LENGTH, OLLAMA_MODEL
 
 OLLAMA_URL = "http://localhost:11434/api/generate"
-OLLAMA_MODEL = "qwen2.5:3b"
 
 
 def build_selection_prompt(candidates):
@@ -16,81 +15,104 @@ def build_selection_prompt(candidates):
         prompt_candidates.append(
             {
                 "index": index,
-                "start_seconds": candidate.get("start"),
-                "end_seconds": candidate.get("end"),
                 "duration_seconds": candidate.get("duration"),
+                "hook_score": candidate.get("score"),
+                "opening_line": candidate.get("opening", ""),
                 "transcript": candidate.get("text", ""),
             }
         )
 
     return f"""
-You are an experienced YouTube Shorts editor.
+You are an editor who cuts videos into YouTube Shorts that people finish.
 
-Select up to {MAX_CLIPS} of the supplied candidates.
+Select up to {MAX_CLIPS} candidates. Rank the strongest hook first.
 
-Rules:
-- Every selected clip must be between {MIN_CLIP_LENGTH} and {MAX_CLIP_LENGTH} seconds.
-- Prefer complete ideas, stories, explanations, and conversations.
-- A clip should include enough context to understand what is happening.
-- Prefer a natural ending, payoff, or conclusion.
-- Reject clips that begin or end in the middle of an important thought.
-- Avoid repeated or overlapping moments.
-- Do not invent candidate indexes.
-- Do not return candidate objects or transcripts.
-- Return only the candidate indexes in selected_ids.
-- If no candidate is suitable, return an empty list.
+A stranger must understand the clip with no other context.
+The first sentence must be the claim, conflict, or question.
+Reject greetings, filler, and slow setups ("hey guys", "welcome back", "so today", "um").
+Prefer a clip that pays off before it ends.
+Prefer 20 to 40 seconds. Allowed length is {MIN_CLIP_LENGTH} to {MAX_CLIP_LENGTH} seconds.
+One idea per clip. Skip overlapping moments.
+hook_score is a hint. Trust the opening line when they disagree.
+Do not invent indexes.
+
+For each pick return:
+- index: the candidate index
+- hook: on-screen text for the first 2 seconds, 8 words or fewer, no hashtags
+- title: under 50 characters, written so someone would tap it
+
+If none qualify, return an empty clips list.
 
 CANDIDATES:
 {json.dumps(prompt_candidates, ensure_ascii=False)}
 """.strip()
 
 
-def _get_selected_ids(answer, candidates):
-    """Normalize supported Ollama response formats."""
+def _clean_line(value, limit):
+    text = " ".join(str(value or "").split()).strip("\"'")
+    return text[:limit].rstrip()
 
+
+def _selection_from_item(item):
+    """Turn one model object into an index plus packaging lines."""
+    if isinstance(item, bool):
+        return None
+    if isinstance(item, int):
+        return {"index": item, "hook": "", "title": ""}
+    if not isinstance(item, dict):
+        return None
+
+    index = item.get("index", item.get("id"))
+    if isinstance(index, bool) or not isinstance(index, int):
+        return None
+
+    return {
+        "index": index,
+        "hook": _clean_line(item.get("hook") or item.get("hook_line"), 80),
+        "title": _clean_line(item.get("title"), 50),
+    }
+
+
+def _get_selections(answer, candidates):
+    """Normalize supported Ollama response formats.
+
+    Returns a list of {index, hook, title} in the model's rank order.
+    """
     if not isinstance(answer, dict):
         raise ValueError("AI response must be a JSON object.")
 
-    if isinstance(answer.get("selected_ids"), list):
-        return answer["selected_ids"]
-
-    # Compatibility with the alternate key returned by earlier tests.
-    if isinstance(answer.get("scriptIndex"), list):
+    raw_items = None
+    if isinstance(answer.get("clips"), list):
+        raw_items = answer["clips"]
+    elif isinstance(answer.get("selected_ids"), list):
+        print("[AI DEBUG] Ollama returned selected_ids without packaging.", flush=True)
+        raw_items = answer["selected_ids"]
+    elif isinstance(answer.get("scriptIndex"), list):
+        print("[AI DEBUG] Ollama used scriptIndex instead of clips.", flush=True)
+        raw_items = answer["scriptIndex"]
+    elif isinstance(answer.get("index"), int):
+        index = answer["index"]
+        if not 0 <= index < len(candidates):
+            raise ValueError(f"Ollama returned an invalid candidate index: {index}")
         print(
-            "[AI DEBUG] Ollama used scriptIndex instead of selected_ids.",
+            f"[AI DEBUG] Ollama returned one candidate object; accepted index {index}.",
             flush=True,
         )
-        return answer["scriptIndex"]
+        raw_items = [answer]
 
-    # Compatibility with Ollama returning one complete candidate object.
-    if isinstance(answer.get("index"), int):
-        index = answer["index"]
+    if raw_items is None:
+        raise ValueError(
+            f"AI response has no usable selection. Returned keys: {list(answer.keys())}"
+        )
 
-        if 0 <= index < len(candidates):
-            candidate = candidates[index]
-
-            # Confirm that the returned index matches the candidate.
-            returned_start = answer.get("start_seconds")
-            returned_end = answer.get("end_seconds")
-
-            if (
-                isinstance(returned_start, (int, float))
-                and isinstance(returned_end, (int, float))
-                and abs(returned_start - candidate["start"]) < 0.1
-                and abs(returned_end - candidate["end"]) < 0.1
-            ):
-                print(
-                    "[AI DEBUG] Ollama returned one candidate object; "
-                    f"accepted candidate index {index}.",
-                    flush=True,
-                )
-                return [index]
-
-        raise ValueError(f"Ollama returned an invalid candidate object: index={index}")
-
-    raise ValueError(
-        f"AI response has no usable selection. Returned keys: {list(answer.keys())}"
-    )
+    selections = []
+    for item in raw_items:
+        selection = _selection_from_item(item)
+        if selection is None:
+            print(f"[AI DEBUG] Skipped unreadable selection item: {item!r}", flush=True)
+            continue
+        selections.append(selection)
+    return selections
 
 
 def ask_local_ai(candidates):
@@ -100,15 +122,21 @@ def ask_local_ai(candidates):
     response_schema = {
         "type": "object",
         "properties": {
-            "selected_ids": {
+            "clips": {
                 "type": "array",
-                "items": {"type": "integer"},
                 "maxItems": MAX_CLIPS,
-                "uniqueItems": True,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "index": {"type": "integer"},
+                        "hook": {"type": "string"},
+                        "title": {"type": "string"},
+                    },
+                    "required": ["index", "hook", "title"],
+                },
             }
         },
-        "required": ["selected_ids"],
-        "additionalProperties": False,
+        "required": ["clips"],
     }
 
     payload = {
@@ -149,14 +177,14 @@ def ask_local_ai(candidates):
 
     print("[AI DEBUG] Parsed JSON:", repr(answer), flush=True)
 
-    selected_ids = _get_selected_ids(answer, candidates)
+    selections = _get_selections(answer, candidates)
 
-    if not isinstance(selected_ids, list):
-        raise ValueError("Selected IDs must be a list.")
+    if not isinstance(selections, list):
+        raise ValueError("Selections must be a list.")
 
-    print("[AI DEBUG] Selected IDs:", repr(selected_ids), flush=True)
+    print("[AI DEBUG] Selections:", repr(selections), flush=True)
 
-    return selected_ids
+    return selections
 
 
 def select_clips_with_ai(candidates):
@@ -164,14 +192,18 @@ def select_clips_with_ai(candidates):
         return []
 
     try:
-        print("[AutoShorts] Asking Ollama to select clips...", flush=True)
+        print(
+            f"[AutoShorts] Asking Ollama ({OLLAMA_MODEL}) to select clips...",
+            flush=True,
+        )
 
-        selected_ids = ask_local_ai(candidates)
+        selections = ask_local_ai(candidates)
 
         selected = []
         seen = set()
 
-        for index in selected_ids:
+        for selection in selections:
+            index = selection.get("index")
             if (
                 isinstance(index, bool)
                 or not isinstance(index, int)
@@ -186,14 +218,19 @@ def select_clips_with_ai(candidates):
                 continue
 
             seen.add(index)
-            selected.append(candidates[index])
+            clip = dict(candidates[index])
+            if selection.get("hook"):
+                clip["hook"] = selection["hook"]
+            if selection.get("title"):
+                clip["title"] = selection["title"]
+            selected.append(clip)
 
         print(
-            f"[AI DEBUG] Accepted {len(selected)} of {len(selected_ids)} returned IDs.",
+            f"[AI DEBUG] Accepted {len(selected)} of {len(selections)} returned clips.",
             flush=True,
         )
 
-        selected.sort(key=lambda clip: clip["start"])
+        # Keep the model's rank so the first file is the strongest hook.
         final = []
 
         for clip in selected:

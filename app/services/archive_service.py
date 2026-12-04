@@ -25,4 +25,8 @@ def create_shorts_archive(clips, archive_path):
         for clip_path in clip_paths:
             archive.write(clip_path, arcname=clip_path.name)
 
+        manifest = clip_paths[0].parent / "shorts.json"
+        if manifest.is_file():
+            archive.write(manifest, arcname=manifest.name)
+
     return archive_path
